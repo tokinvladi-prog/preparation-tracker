@@ -8,6 +8,7 @@ async function assertValidName(name: string, exceptId?: number) {
   if (name.length < 1 || name.length > 40) {
     throw new SubjectError('Название должно быть от 1 до 40 символов');
   }
+
   const all = await db.subjects.toArray();
   const lower = name.toLocaleLowerCase('ru');
   if (
@@ -19,84 +20,139 @@ async function assertValidName(name: string, exceptId?: number) {
   }
 }
 
+const handleMobileTransactionError = (error: any) => {
+  if (
+    error?.name === 'AbortError' ||
+    error?.name === 'TransactionInactiveError' ||
+    error?.name === 'UnknownError' ||
+    error?.message?.includes('Unable to open cursor')
+  ) {
+    console.warn('Транзакция IndexedDB была прервана браузером:', error);
+    throw new SubjectError(
+      'Не удалось сохранить данные. Возможно, приложение было свернуто. Попробуйте еще раз.',
+    );
+  }
+  throw error;
+};
+
 export const subjectsRepo = {
   listAll: () => db.subjects.orderBy('order').toArray(),
-  listActive: () =>
-    db.subjects
-      .orderBy('order')
-      .filter((s) => !s.archived)
-      .toArray(),
+
+  listActive: async () => {
+    const all = await db.subjects.orderBy('order').toArray();
+    return all.filter((s) => !s.archived);
+  },
+
   getById: (id: number) => db.subjects.get(id),
 
-  idsWithSessions: async () =>
-    new Set((await db.sessions.orderBy('subjectId').uniqueKeys()) as number[]),
+  idsWithSessions: async () => {
+    const sessions = await db.sessions.toArray();
+    return new Set(sessions.map((s) => s.subjectId));
+  },
 
-  create: (input: { name: string; color: string }) =>
-    db.transaction('rw', db.subjects, async () => {
-      const name = normalize(input.name);
-      await assertValidName(name);
-      const last = await db.subjects.orderBy('order').last();
-      return db.subjects.add({
-        name,
-        color: input.color,
-        archived: false,
-        order: (last?.order ?? 0) + 1,
-        createdAt: Date.now(),
+  create: async (input: { name: string; color: string }) => {
+    try {
+      return await db.transaction('rw', db.subjects, async () => {
+        const name = normalize(input.name);
+        await assertValidName(name);
+        const last = await db.subjects.orderBy('order').last();
+        return await db.subjects.add({
+          name,
+          color: input.color,
+          archived: false,
+          order: (last?.order ?? 0) + 1,
+          createdAt: Date.now(),
+        });
       });
-    }),
+    } catch (error) {
+      handleMobileTransactionError(error);
+    }
+  },
 
-  update: (id: number, input: { name: string; color: string }) =>
-    db.transaction('rw', db.subjects, async () => {
-      const name = normalize(input.name);
-      await assertValidName(name, id);
-      await db.subjects.update(id, { name, color: input.color });
-    }),
+  update: async (id: number, input: { name: string; color: string }) => {
+    try {
+      await db.transaction('rw', db.subjects, async () => {
+        const name = normalize(input.name);
+        await assertValidName(name, id);
+        await db.subjects.update(id, { name, color: input.color });
+      });
+    } catch (error) {
+      handleMobileTransactionError(error);
+    }
+  },
 
-  archive: (id: number) =>
-    db.transaction('rw', db.subjects, db.settings, async () => {
-      await db.subjects.update(id, { archived: true });
-      const settings = await db.settings.get('app');
-      if (settings?.defaultSubjectId === id) {
-        await db.settings.update('app', { defaultSubjectId: null });
-      }
-    }),
-
-  restore: (id: number) => db.subjects.update(id, { archived: false }),
-
-  remove: (id: number) =>
-    db.transaction(
-      'rw',
-      db.subjects,
-      db.sessions,
-      db.activeTimer,
-      db.settings,
-      async () => {
-        if ((await db.sessions.where('subjectId').equals(id).count()) > 0) {
-          throw new SubjectError(
-            'У предмета есть сессии, его можно только архивировать',
-          );
-        }
-        if ((await db.activeTimer.get('current'))?.subjectId === id) {
-          throw new SubjectError('Предмет используется активным таймером');
-        }
-        await db.subjects.delete(id);
+  archive: async (id: number) => {
+    try {
+      await db.transaction('rw', db.subjects, db.settings, async () => {
+        await db.subjects.update(id, { archived: true });
         const settings = await db.settings.get('app');
         if (settings?.defaultSubjectId === id) {
           await db.settings.update('app', { defaultSubjectId: null });
         }
-      },
-    ),
+      });
+    } catch (error) {
+      handleMobileTransactionError(error);
+    }
+  },
 
-  reorder: (ids: number[]) =>
-    db.transaction('rw', db.subjects, async () => {
-      const found = (await db.subjects.bulkGet(ids)).filter(
-        (s) => s !== undefined,
+  restore: async (id: number) => {
+    try {
+      await db.subjects.update(id, { archived: false });
+    } catch (error) {
+      handleMobileTransactionError(error);
+    }
+  },
+
+  remove: async (id: number) => {
+    try {
+      await db.transaction(
+        'rw',
+        db.subjects,
+        db.sessions,
+        db.activeTimer,
+        db.settings,
+        async () => {
+          if ((await db.sessions.where('subjectId').equals(id).count()) > 0) {
+            throw new SubjectError(
+              'У предмета есть сессии, его можно только архивировать',
+            );
+          }
+          if ((await db.activeTimer.get('current'))?.subjectId === id) {
+            throw new SubjectError('Предмет используется активным таймером');
+          }
+          await db.subjects.delete(id);
+          const settings = await db.settings.get('app');
+          if (settings?.defaultSubjectId === id) {
+            await db.settings.update('app', { defaultSubjectId: null });
+          }
+        },
       );
-      if (found.length !== ids.length)
-        throw new SubjectError('Список предметов изменился, повторите попытку');
-      const slots = found.map((s) => s.order).sort((a, b) => a - b);
-      for (let i = 0; i < ids.length; i++) {
-        await db.subjects.update(ids[i], { order: slots[i] });
-      }
-    }),
+    } catch (error) {
+      handleMobileTransactionError(error);
+    }
+  },
+
+  reorder: async (ids: number[]) => {
+    try {
+      await db.transaction('rw', db.subjects, async () => {
+        const found = (await db.subjects.bulkGet(ids)).filter(
+          (s) => s !== undefined,
+        ) as Array<{ order: number }>;
+
+        if (found.length !== ids.length)
+          throw new SubjectError(
+            'Список предметов изменился, повторите попытку',
+          );
+
+        const slots = found.map((s) => s.order).sort((a, b) => a - b);
+
+        const updates = ids.map((id, index) =>
+          db.subjects.update(id, { order: slots[index] }),
+        );
+        await Promise.all(updates);
+      });
+    } catch (error) {
+      handleMobileTransactionError(error);
+    }
+  },
 };
