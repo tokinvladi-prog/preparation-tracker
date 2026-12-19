@@ -2,7 +2,6 @@ import { createBrowserRouter, Navigate } from 'react-router';
 import HomePage from '../pages/HomePage';
 import AppLayout from './AppLayout';
 import SessionsPage from '../pages/SessionsPage';
-import SessionFormPage from '../pages/SessionsFormPage';
 import StatsLayout from '../features/stats/StatsLayout';
 import StatsPage from '../pages/StatsPage';
 import SubjectsPage from '../pages/SubjectsPage';
@@ -22,16 +21,6 @@ const router = createBrowserRouter([
       {
         path: 'sessions',
         element: <SessionsPage />,
-        children: [
-          {
-            path: 'new',
-            element: <SessionFormPage />,
-          },
-          {
-            path: ':id/edit',
-            element: <SessionFormPage />,
-          },
-        ],
       },
       {
         path: 'stats',
